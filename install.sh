@@ -1,6 +1,72 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# --- INICIO: VALIDACIÓN DE LICENCIA ---
+API_URL="http://129.153.126.98:5000/verificar"
+KEY_FILE="/etc/panel_ssh.key"
+
+validar_licencia() {
+  local user_key=""
+  local server_ip=""
+  local respuesta=""
+  local status=""
+  local mensaje=""
+  local expira=""
+
+  if [ -f "$KEY_FILE" ]; then
+    user_key="$(tr -d '[:space:]' < "$KEY_FILE")"
+  fi
+
+  if [ -z "$user_key" ]; then
+    clear
+    echo "+=======================================================+"
+    echo "|        ACTIVACIÓN DE LICENCIA - PANEL SSH / TUNEL     |"
+    echo "+=======================================================+"
+    read -rp "-> Ingresa tu KEY de licencia: " user_key
+    user_key="$(echo "$user_key" | tr -d '[:space:]')"
+  fi
+
+  if [ -z "$user_key" ]; then
+    echo "❌ Debes ingresar una KEY válida."
+    exit 1
+  fi
+
+  server_ip="$(curl -fsSL --max-time 5 https://ifconfig.me 2>/dev/null || curl -fsSL --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+  server_ip="$(echo "$server_ip" | tr -d '[:space:]')"
+
+  if [ -z "$server_ip" ]; then
+    echo "❌ No se pudo obtener la IP pública de este servidor."
+    exit 1
+  fi
+
+  respuesta="$(curl -fsS --max-time 10 -X POST "$API_URL" \
+    -d "key=${user_key}" \
+    -d "ip=${server_ip}" 2>/dev/null || true)"
+
+  if [ -z "$respuesta" ]; then
+    echo "❌ No se pudo conectar con el servidor de licencias ($API_URL)."
+    exit 1
+  fi
+
+  status="$(printf '%s' "$respuesta" | grep -o '"status": *"[^"]*"' | head -n1 | cut -d'"' -f4)"
+  mensaje="$(printf '%s' "$respuesta" | grep -o '"mensaje": *"[^"]*"' | head -n1 | cut -d'"' -f4)"
+  expira="$(printf '%s' "$respuesta" | grep -o '"expira": *"[^"]*"' | head -n1 | cut -d'"' -f4)"
+
+  if [ "$status" != "ok" ]; then
+    rm -f "$KEY_FILE"
+    echo "❌ Licencia rechazada: ${mensaje:-Acceso denegado}"
+    exit 1
+  fi
+
+  printf '%s\n' "$user_key" > "$KEY_FILE"
+  chmod 600 "$KEY_FILE"
+  echo "✅ Licencia verificada correctamente (Vence: ${expira:-N/A})"
+  sleep 1
+}
+
+validar_licencia
+# --- FIN: VALIDACIÓN DE LICENCIA ---
+
 REPO_BASE="https://raw.githubusercontent.com/thevincel01/panel-ssh-tunel/main"
 
 # Nombres de archivos en tu repo (ajústalos si usas otros nombres)
