@@ -1,0 +1,1065 @@
+#!/usr/bin/env bash
+source /usr/local/bin/animaciones.sh 2>/dev/null || true
+declare -f anim_carga_menu >/dev/null 2>&1 && anim_carga_menu
+source /usr/local/bin/animaciones.sh 2>/dev/null || true
+set -euo pipefail
+
+LIMITS_FILE="/etc/security/limits.d/ssh-cuentas.conf"
+LOG_FILE="/var/log/ssh-cuentas.log"
+CREDS_FILE="/etc/ssh-cuentas-credenciales.tsv"
+BHTTP_BIN="/opt/bhttp/bhttp-server"
+BHTTP_SERVICE_FILE="/etc/systemd/system/bhttp-server.service"
+BHTTP_SERVICE="bhttp-server.service"
+LISTEN_HOST="0.0.0.0"
+TUNNEL_PORT="8883"
+BHTTP_SUBIDA="4"
+BHTTP_DESCARGA="8"
+BHTTP_BATCH="8"
+
+ESC=$(printf '\033')
+RESET="${ESC}[0m"
+BOLD="${ESC}[1m"
+CYAN="${ESC}[1;96m"
+MAGENTA="${ESC}[1;95m"
+GREEN="${ESC}[1;92m"
+YELLOW="${ESC}[1;93m"
+BLUE="${ESC}[1;94m"
+RED="${ESC}[1;91m"
+WHITE="${ESC}[1;97m"
+BG_PURPLE="${ESC}[45;97m"
+BG_DARK_BLUE="${ESC}[44;97m"
+
+mkdir -p "$(dirname "$LIMITS_FILE")" "$(dirname "$LOG_FILE")" "$(dirname "$CREDS_FILE")" "$(dirname "$BHTTP_BIN")"
+touch "$LIMITS_FILE" "$LOG_FILE" "$CREDS_FILE"
+chmod 600 "$CREDS_FILE"
+
+obtener_ip() {
+  local ip=""
+  for svc in "https://api.ipify.org" "https://ifconfig.me/ip" "https://icanhazip.com"; do
+    ip=$(curl -fsS --max-time 4 "$svc" 2>/dev/null | tr -d '[:space:]' || true)
+    if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+      echo "$ip"
+      return 0
+    fi
+  done
+
+  ip=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+  echo "${ip:-desconocida}"
+}
+
+imprimir_resumen() {
+  local ip="$1"
+  local user="$2"
+  local pass="$3"
+  local exp="$4"
+  local max_conn="$5"
+
+  echo ""
+  echo "${MAGENTA}+==============================================+${RESET}"
+  echo "${BG_PURPLE}${BOLD}        DATOS LISTOS PARA COPIAR Y PEGAR        ${RESET}"
+  echo "${MAGENTA}+==============================================+${RESET}"
+  echo "${CYAN}  Tipo de tunel : ${GREEN}${BOLD}BHTTP v1${RESET}"
+  echo "${CYAN}  Servidor      : ${YELLOW}${BOLD}${ip}${RESET}"
+  echo "${CYAN}  Puerto        : ${WHITE}${BOLD}${TUNNEL_PORT}${RESET}"
+  echo "${CYAN}  Usuario       : ${GREEN}${BOLD}${user}${RESET}"
+  echo "${CYAN}  Contrasena    : ${YELLOW}${BOLD}${pass}${RESET}"
+  echo "${CYAN}  Subida        : ${BLUE}${BOLD}${BHTTP_SUBIDA}${RESET}"
+  echo "${CYAN}  Descarga      : ${BLUE}${BOLD}${BHTTP_DESCARGA}${RESET}"
+  echo "${CYAN}  Batch         : ${BLUE}${BOLD}${BHTTP_BATCH}${RESET}"
+  echo "${CYAN}  Expira        : ${WHITE}${exp}${RESET}"
+  echo "${CYAN}  Max conex.    : ${MAGENTA}${BOLD}${max_conn}${RESET}"
+  echo "${MAGENTA}+==============================================+${RESET}"
+}
+
+crear() {
+  local user="$1"
+  local pass="$2"
+  local days="$3"
+  local max_conn="$4"
+
+  if id "$user" &>/dev/null; then
+    echo "${RED}[X] Error: el usuario '$user' ya existe.${RESET}"
+    return 1
+  fi
+
+  local exp_date vps_ip
+  exp_date=$(date -d "+${days} days" +%Y-%m-%d)
+  vps_ip=$(obtener_ip)
+
+  useradd -e "$exp_date" -s /usr/sbin/nologin -M "$user"
+  echo "${user}:${pass}" | chpasswd
+
+  sed -i "/^${user}[[:space:]]/d" "$LIMITS_FILE"
+  echo "${user}        hard    maxlogins     ${max_conn}" >> "$LIMITS_FILE"
+
+  sed -i "/^${user}\t/d" "$CREDS_FILE"
+  printf "%s\t%s\t%s\t%s\t%s\n" "$user" "$pass" "$exp_date" "$max_conn" "$vps_ip" >> "$CREDS_FILE"
+
+  echo "$(date '+%Y-%m-%d %H:%M:%S') | ADD | user=$user | exp=$exp_date | max=$max_conn | ip=$vps_ip" >> "$LOG_FILE"
+
+  echo "${GREEN}[OK] Cuenta creada con exito.${RESET}"
+  imprimir_resumen "$vps_ip" "$user" "$pass" "$exp_date" "$max_conn"
+}
+
+borrar() {
+  local user="$1"
+  if ! id "$user" &>/dev/null; then
+    echo "${RED}[X] Error: el usuario '$user' no existe.${RESET}"
+    return 1
+  fi
+
+  pkill -u "$user" 2>/dev/null || true
+  userdel -r "$user" 2>/dev/null || userdel "$user"
+  sed -i "/^${user}[[:space:]]/d" "$LIMITS_FILE"
+  sed -i "/^${user}\t/d" "$CREDS_FILE"
+  echo "$(date '+%Y-%m-%d %H:%M:%S') | DEL | user=$user" >> "$LOG_FILE"
+  echo "${GREEN}[OK] Usuario '$user' eliminado correctamente.${RESET}"
+}
+
+listar() {
+  echo "${CYAN}+======================+================+${RESET}"
+  printf "${CYAN}| ${YELLOW}%-20s ${CYAN}| ${GREEN}%-14s ${CYAN}|\n" "USUARIO" "EXPIRACION"
+  echo "${CYAN}+======================+================+${RESET}"
+  local found=0
+  while IFS=: read -r u _ uid _ _ _ _; do
+    if [ "$uid" -ge 1000 ] && [ "$u" != "nobody" ]; then
+      found=1
+      local exp
+      exp=$(chage -l "$u" 2>/dev/null | awk -F': ' '/Account expires/ {print $2}')
+      printf "${CYAN}| ${WHITE}%-20s ${CYAN}| ${MAGENTA}%-14s ${CYAN}|\n" "$u" "${exp:-nunca}"
+    fi
+  done < /etc/passwd
+
+  if [ "$found" -eq 0 ]; then
+    echo "${CYAN}| ${YELLOW}No hay cuentas creadas todavia.             ${CYAN}|${RESET}"
+  fi
+  echo "${CYAN}+======================+================+${RESET}"
+}
+
+ver_credenciales() {
+  local filtro="${1:-}"
+  local current_ip
+  current_ip=$(obtener_ip)
+
+  if [ ! -s "$CREDS_FILE" ]; then
+    echo "${YELLOW}[!] No hay credenciales registradas en el script todavia.${RESET}"
+    return 0
+  fi
+
+  local matched=0
+  while IFS=$'\t' read -r u p exp max saved_ip; do
+    [ -z "${u:-}" ] && continue
+    if [ -n "$filtro" ] && [ "$u" != "$filtro" ]; then
+      continue
+    fi
+    matched=1
+    imprimir_resumen "${saved_ip:-$current_ip}" "$u" "$p" "$exp" "$max"
+  done < "$CREDS_FILE"
+
+  if [ "$matched" -eq 0 ]; then
+    echo "${RED}[X] No se encontraron credenciales para el usuario '$filtro'.${RESET}"
+  fi
+}
+
+instalar_bhttp_auto() {
+  echo "${CYAN}[*] Compilando binario BHTTP en ${BHTTP_BIN}...${RESET}"
+  mkdir -p "$(dirname "$BHTTP_BIN")"
+
+  if ! command -v gcc >/dev/null 2>&1; then
+    echo "${YELLOW}[*] Instalando gcc...${RESET}"
+    apt-get update -qq && apt-get install -y -qq gcc
+  fi
+
+  local src_dir
+  src_dir=$(mktemp -d)
+  cat > "${src_dir}/server.c" <<'CEOF'
+#define _POSIX_C_SOURCE 200112L
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+typedef struct {
+    int a;
+    int b;
+} pair_t;
+
+static int send_all(int fd, const char *data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t w = send(fd, data + sent, len - sent, 0);
+        if (w <= 0) return -1;
+        sent += (size_t)w;
+    }
+    return 0;
+}
+
+static int is_http_handshake(const char *buf, ssize_t n) {
+    if (n <= 0) return 0;
+    const char *methods[] = {"GET ", "POST ", "PUT ", "HEAD ", "OPTIONS ", "CONNECT ", "PATCH ", "DELETE "};
+    for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+        size_t mlen = strlen(methods[i]);
+        if ((size_t)n >= mlen && strncmp(buf, methods[i], mlen) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void drain_http_headers(int fd, char *buf, ssize_t *len, size_t cap) {
+    while (*len > 0 && *len < (ssize_t)(cap - 1)) {
+        buf[*len] = '\0';
+        if (strstr(buf, "\r\n\r\n") != NULL || strstr(buf, "\n\n") != NULL) {
+            return;
+        }
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 150000;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        ssize_t r = recv(fd, buf + *len, cap - 1 - (size_t)(*len), 0);
+        if (r <= 0) break;
+        *len += r;
+    }
+    struct timeval tv_zero = {0, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv_zero, sizeof(tv_zero));
+}
+
+static void *relay_worker(void *arg) {
+    pair_t *p = (pair_t *)arg;
+    char buf[65536];
+    ssize_t n;
+    while ((n = recv(p->a, buf, sizeof(buf), 0)) > 0) {
+        if (send_all(p->b, buf, (size_t)n) < 0) break;
+    }
+    shutdown(p->a, SHUT_RDWR);
+    shutdown(p->b, SHUT_RDWR);
+    close(p->a);
+    close(p->b);
+    free(p);
+    return NULL;
+}
+
+static void *client_worker(void *arg) {
+    int client_fd = *(int *)arg;
+    free(arg);
+
+    struct timeval tv;
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    char first_buf[8192];
+    ssize_t n = recv(client_fd, first_buf, sizeof(first_buf) - 1, 0);
+
+    struct timeval tv_zero = {0, 0};
+    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv_zero, sizeof(tv_zero));
+
+    if (n <= 0) {
+        close(client_fd);
+        return NULL;
+    }
+
+    int http_mode = is_http_handshake(first_buf, n);
+    if (http_mode) {
+        drain_http_headers(client_fd, first_buf, &n, sizeof(first_buf));
+        const char *resp = "HTTP/1.1 200 Connection established\r\n\r\n";
+        if (send_all(client_fd, resp, strlen(resp)) < 0) {
+            close(client_fd);
+            return NULL;
+        }
+    }
+
+    int up_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (up_fd < 0) {
+        close(client_fd);
+        return NULL;
+    }
+
+    struct sockaddr_in up_addr;
+    memset(&up_addr, 0, sizeof(up_addr));
+    up_addr.sin_family = AF_INET;
+    up_addr.sin_port = htons(22);
+    inet_pton(AF_INET, "127.0.0.1", &up_addr.sin_addr);
+
+    if (connect(up_fd, (struct sockaddr *)&up_addr, sizeof(up_addr)) < 0) {
+        close(up_fd);
+        close(client_fd);
+        return NULL;
+    }
+
+    if (!http_mode) {
+        if (send_all(up_fd, first_buf, (size_t)n) < 0) {
+            close(up_fd);
+            close(client_fd);
+            return NULL;
+        }
+    }
+
+    pair_t *p1 = malloc(sizeof(pair_t));
+    pair_t *p2 = malloc(sizeof(pair_t));
+    if (!p1 || !p2) {
+        free(p1);
+        free(p2);
+        close(up_fd);
+        close(client_fd);
+        return NULL;
+    }
+    p1->a = client_fd; p1->b = up_fd;
+    p2->a = up_fd;     p2->b = client_fd;
+
+    pthread_t t1, t2;
+    pthread_create(&t1, NULL, relay_worker, p1);
+    pthread_create(&t2, NULL, relay_worker, p2);
+    pthread_detach(t1);
+    pthread_detach(t2);
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    const char *listen_ip = "0.0.0.0";
+    int port = 8883;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-listen") == 0 && i + 1 < argc) {
+            listen_ip = argv[++i];
+        } else if (strcmp(argv[i], "-port") == 0 && i + 1 < argc) {
+            port = atoi(argv[++i]);
+        }
+    }
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) return 1;
+
+    int opt = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, listen_ip, &addr.sin_addr);
+
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        perror("bind");
+        return 1;
+    }
+    if (listen(srv, 256) < 0) {
+        perror("listen");
+        return 1;
+    }
+
+    printf("BHTTP Server escuchando en %s:%d -> 127.0.0.1:22\n", listen_ip, port);
+    fflush(stdout);
+
+    while (1) {
+        int *cfd = malloc(sizeof(int));
+        if (!cfd) continue;
+        *cfd = accept(srv, NULL, NULL);
+        if (*cfd < 0) {
+            free(cfd);
+            continue;
+        }
+        pthread_t th;
+        pthread_create(&th, NULL, client_worker, cfd);
+        pthread_detach(th);
+    }
+    return 0;
+}
+CEOF
+
+  gcc -O2 -pthread "${src_dir}/server.c" -o "$BHTTP_BIN"
+  chmod +x "$BHTTP_BIN"
+  rm -rf "$src_dir"
+
+  cat > "$BHTTP_SERVICE_FILE" <<SEOF
+[Unit]
+Description=BHTTP Server
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=${BHTTP_BIN} -listen ${LISTEN_HOST} -port ${TUNNEL_PORT}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+SEOF
+
+  systemctl daemon-reload
+  systemctl enable "$BHTTP_SERVICE" >/dev/null 2>&1 || true
+  echo "${GREEN}[OK] Binario y servicio ${BHTTP_SERVICE} compilados e instalados.${RESET}"
+}
+
+asegurar_bhttp_listo() {
+  if [ ! -x "$BHTTP_BIN" ] || ! systemctl cat "$BHTTP_SERVICE" >/dev/null 2>&1; then
+    echo "${YELLOW}[!] Faltaba el binario o el servicio BHTTP. Instalando automaticamente...${RESET}"
+    instalar_bhttp_auto
+  fi
+}
+
+ver_estado_bhttp() {
+  systemctl status "$BHTTP_SERVICE" --no-pager || true
+  echo ""
+  echo "${CYAN}Puerto ${YELLOW}${TUNNEL_PORT}${CYAN}:${RESET}"
+  ss -tulpn 2>/dev/null | grep ":${TUNNEL_PORT} " || netstat -tlpn 2>/dev/null | grep ":${TUNNEL_PORT} " || echo "${YELLOW}Sin registro de socket en ${TUNNEL_PORT}${RESET}"
+}
+
+iniciar_bhttp() {
+  asegurar_bhttp_listo
+  if systemctl start "$BHTTP_SERVICE"; then
+    echo "${GREEN}[OK] Servicio ${BHTTP_SERVICE} iniciado correctamente.${RESET}"
+  else
+    echo "${RED}[X] Error al iniciar ${BHTTP_SERVICE}.${RESET}"
+    return 1
+  fi
+}
+
+detener_bhttp() {
+  if systemctl stop "$BHTTP_SERVICE"; then
+    echo "${YELLOW}[OK] Servicio ${BHTTP_SERVICE} detenido correctamente.${RESET}"
+  else
+    echo "${RED}[X] Error al detener ${BHTTP_SERVICE}.${RESET}"
+    return 1
+  fi
+}
+
+reiniciar_bhttp() {
+  asegurar_bhttp_listo
+  if systemctl restart "$BHTTP_SERVICE"; then
+    echo "${CYAN}[OK] Servicio ${BHTTP_SERVICE} reiniciado correctamente.${RESET}"
+  else
+    echo "${RED}[X] Error al reiniciar ${BHTTP_SERVICE}.${RESET}"
+    return 1
+  fi
+}
+
+pausa() {
+  echo ""
+  read -rp "${YELLOW}Presiona Enter para continuar...${RESET}"
+}
+
+UDP_PORT="7400"
+UDP_DIR="/root/udp"
+UDP_BIN="${UDP_DIR}/udp-custom"
+UDP_CFG="${UDP_DIR}/config.json"
+UDP_SERVICE="udp-custom.service"
+
+asegurar_udp_custom() {
+    mkdir -p "$UDP_DIR"
+
+    if [ ! -f "$UDP_CFG" ]; then
+        cat > "$UDP_CFG" <<EOF
+{
+  "listen": ":${UDP_PORT}",
+  "stream_buffer": 33554432,
+  "receive_buffer": 8388608,
+  "auth": {
+    "mode": "passwords",
+    "passwords": []
+  },
+  "exclude": [22, 8883]
+}
+EOF
+    fi
+
+    if [ ! -f "/etc/systemd/system/${UDP_SERVICE}" ]; then
+        cat > "/etc/systemd/system/${UDP_SERVICE}" <<EOF
+[Unit]
+Description=UDP Custom Server (Port ${UDP_PORT})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=${UDP_DIR}
+ExecStart=${UDP_BIN} -exclude 22,8883
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload
+        systemctl enable "$UDP_SERVICE" >/dev/null 2>&1 || true
+    fi
+
+    if [ ! -x "$UDP_BIN" ]; then
+        echo -e "${RED}[!] No se encontro el binario ejecutable en ${UDP_BIN}.${RESET}"
+        echo -e "${YELLOW}[i] Copia el binario 'udp-custom' a ${UDP_BIN} y haz: chmod +x ${UDP_BIN}${RESET}"
+        return 1
+    fi
+
+    if ! systemctl is-active --quiet "$UDP_SERVICE"; then
+        systemctl restart "$UDP_SERVICE"
+        sleep 1
+    fi
+
+    return 0
+}
+
+
+ultimos_dispositivos_recientes() {
+    local hf="/root/udp/historial_conexiones.log"
+    local db="/root/udp/dispositivos.db"
+    local udp_p="${UDP_PORT:-7400}"
+    local ts_now
+    ts_now="$(date '+%Y-%m-%d %H:%M:%S')"
+
+    mkdir -p /root/udp
+    [ -f "$hf" ] || touch "$hf"
+    [ -f "$db" ] || touch "$db"
+
+    ss -tn 2>/dev/null | awk -v ts="$ts_now" '$1!="LISTEN" && $4~":8883$" { p=$5; gsub(/^\[::ffff:/,"",p); gsub(/::ffff:/,"",p); gsub(/\]$/,"",p); ip=p; if(match(p,/^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):[0-9]+$/,m)) ip=m[1]; else if(match(p,/^\[([^\]]+)\]:[0-9]+$/,m)) ip=m[1]; else sub(/:[^:]+$/,"",ip); if(ip!="" && ip!="0.0.0.0" && ip!="127.0.0.1" && ip!="::" && ip!="::1") printf "%s|BHTTP|%s
+",ts,ip }' >> "$hf"
+    ss -un 2>/dev/null | awk -v ts="$ts_now" -v up=":${udp_p}" '$4~up"$" { p=$5; gsub(/^\[::ffff:/,"",p); gsub(/::ffff:/,"",p); gsub(/\]$/,"",p); ip=p; if(match(p,/^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):[0-9]+$/,m)) ip=m[1]; else if(match(p,/^\[([^\]]+)\]:[0-9]+$/,m)) ip=m[1]; else sub(/:[^:]+$/,"",ip); if(ip!="" && ip!="0.0.0.0" && ip!="127.0.0.1" && ip!="::" && ip!="::1") printf "%s|UDP|%s
+",ts,ip }' >> "$hf"
+
+    printf "
+=== ULTIMOS DISPOSITIVOS CONECTADOS (UDP + BHTTP) ===
+"
+    if [ ! -s "$hf" ]; then
+        echo "  No hay conexiones registradas aun en :8883 ni :${udp_p}."
+        return 0
+    fi
+
+    awk -F"|" -v db="$db" '
+        BEGIN {
+            while ((getline l < db) > 0) {
+                gsub(/
+$/, "", l)
+                s = index(l, "|")
+                if (s > 0) {
+                    k = substr(l, 1, s - 1)
+                    v = substr(l, s + 1)
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+                    if (k != "" && v != "") m[k] = v
+                }
+            }
+            close(db)
+        }
+        {
+            gsub(/
+$/, "", $0)
+            if (NF >= 3) {
+                k = $2 "|" $3
+                ts[k] = $1
+                ord[++n] = k
+            }
+        }
+        END {
+            for (i = n; i >= 1; i--) {
+                k = ord[i]
+                if (seen[k]++) continue
+                split(k, a, "|")
+                mod = (a[2] in m) ? m[a[2]] : "Modelo no asignado"
+                printf "  [%s] %-5s %-16s --> [%s]
+", ts[k], a[1], a[2], mod
+                if (++c >= 25) break
+            }
+        }
+    ' "$hf"
+}
+
+
+menu_modelos_dispositivos() {
+    local udp_port="${UDP_PORT:-7400}"
+    local bhttp_port="8883"
+    local dev_db="/root/udp/dispositivos.db"
+    local active_ips idx ip_sel modelo_sel tmp_file ip_item actual_mod
+
+    mkdir -p /root/udp
+    [ -f "$dev_db" ] || touch "$dev_db"
+
+    active_ips="$({
+        ss -tn 2>/dev/null | awk -v bp=":${bhttp_port}" '
+            $1 != "LISTEN" && $4 ~ bp"$" {
+                peer=$5
+                gsub(/^\[::ffff:/, "", peer)
+                gsub(/::ffff:/, "", peer)
+                gsub(/\]$/, "", peer)
+                ip=peer
+                if (match(peer, /^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):[0-9]+$/, mm)) ip=mm[1]
+                else if (match(peer, /^\[([^]]+)\]:[0-9]+$/, mm)) ip=mm[1]
+                else sub(/:[^:]+$/, "", ip)
+                if (ip != "" && ip != "*" && ip != "0.0.0.0" && ip != "127.0.0.1" && ip != "::" && ip != "::1") print ip
+            }'
+        ss -un 2>/dev/null | awk -v up=":${udp_port}" '
+            $4 ~ up"$" {
+                peer=$5
+                gsub(/^\[::ffff:/, "", peer)
+                gsub(/::ffff:/, "", peer)
+                gsub(/\]$/, "", peer)
+                ip=peer
+                if (match(peer, /^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):[0-9]+$/, mm)) ip=mm[1]
+                else if (match(peer, /^\[([^]]+)\]:[0-9]+$/, mm)) ip=mm[1]
+                else sub(/:[^:]+$/, "", ip)
+                if (ip != "" && ip != "*" && ip != "0.0.0.0" && ip != "127.0.0.1" && ip != "::" && ip != "::1") print ip
+            }'
+    } | awk '!seen[$0]++')"
+
+    printf "\n=== ASIGNAR MODELO A DISPOSITIVOS ===\n"
+    if [ -n "$active_ips" ]; then
+        echo "IPs activas detectadas ahora mismo:"
+        idx=1
+        while IFS= read -r ip_item; do
+            actual_mod="$(awk -F'|' -v target="$ip_item" '
+                {
+                    gsub(/\r$/, "", $0)
+                    sep = index($0, "|")
+                    if (sep > 0) {
+                        k = substr($0, 1, sep - 1)
+                        v = substr($0, sep + 1)
+                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+                        if (k == target) found = v
+                    }
+                }
+                END { print (found != "" ? found : "Sin asignar") }
+            ' "$dev_db")"
+            printf "  [%d] %s  -->  [%s]\n" "$idx" "$ip_item" "$actual_mod"
+            idx=$((idx + 1))
+        done <<< "$active_ips"
+        echo "  [A] Asignar un modelo a TODAS las IPs activas"
+    else
+        echo "  No hay IPs activas en :8883 ni :7400 en este momento."
+    fi
+    echo "  [M] Escribir una IP manualmente"
+    echo "  [0] Volver"
+    read -r -p "Elige una opcion: " ip_sel
+
+    case "$ip_sel" in
+        0|"") return 0 ;;
+        [Aa])
+            if [ -z "$active_ips" ]; then
+                echo "[!] No hay IPs activas."
+                return 0
+            fi
+            read -r -p "Modelo para TODAS las IPs activas (ej. Redmi Note 9 Pro): " modelo_sel
+            [ -z "$modelo_sel" ] && { echo "[!] Modelo vacio."; return 0; }
+            while IFS= read -r ip_item; do
+                tmp_file="$(mktemp)"
+                awk -F'|' -v target="$ip_item" '
+                    {
+                        gsub(/\r$/, "", $0)
+                        if ($0 ~ /^[[:space:]]*(#|$)/) { print; next }
+                        sep = index($0, "|")
+                        if (sep > 0) {
+                            k = substr($0, 1, sep - 1)
+                            gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+                            if (k != target) print
+                        }
+                    }
+                ' "$dev_db" > "$tmp_file"
+                printf "%s|%s\n" "$ip_item" "$modelo_sel" >> "$tmp_file"
+                mv "$tmp_file" "$dev_db"
+            done <<< "$active_ips"
+            echo "[OK] Modelo '$modelo_sel' asignado a todas las IPs activas."
+            ;;
+        [Mm])
+            read -r -p "IP: " ip_item
+            [ -z "$ip_item" ] && { echo "[!] IP vacia."; return 0; }
+            read -r -p "Modelo: " modelo_sel
+            [ -z "$modelo_sel" ] && { echo "[!] Modelo vacio."; return 0; }
+            tmp_file="$(mktemp)"
+            awk -F'|' -v target="$ip_item" '
+                {
+                    gsub(/\r$/, "", $0)
+                    if ($0 ~ /^[[:space:]]*(#|$)/) { print; next }
+                    sep = index($0, "|")
+                    if (sep > 0) {
+                        k = substr($0, 1, sep - 1)
+                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+                        if (k != target) print
+                    }
+                }
+            ' "$dev_db" > "$tmp_file"
+            printf "%s|%s\n" "$ip_item" "$modelo_sel" >> "$tmp_file"
+            mv "$tmp_file" "$dev_db"
+            echo "[OK] Guardado: $ip_item -> $modelo_sel"
+            ;;
+        *)
+            if [[ "$ip_sel" =~ ^[0-9]+$ ]] && [ "$ip_sel" -ge 1 ]; then
+                ip_item="$(printf "%s\n" "$active_ips" | sed -n "${ip_sel}p")"
+                [ -z "$ip_item" ] && { echo "[!] Fuera de rango."; return 0; }
+                read -r -p "Modelo para $ip_item: " modelo_sel
+                [ -z "$modelo_sel" ] && { echo "[!] Modelo vacio."; return 0; }
+                tmp_file="$(mktemp)"
+                awk -F'|' -v target="$ip_item" '
+                    {
+                        gsub(/\r$/, "", $0)
+                        if ($0 ~ /^[[:space:]]*(#|$)/) { print; next }
+                        sep = index($0, "|")
+                        if (sep > 0) {
+                            k = substr($0, 1, sep - 1)
+                            gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+                            if (k != target) print
+                        }
+                    }
+                ' "$dev_db" > "$tmp_file"
+                printf "%s|%s\n" "$ip_item" "$modelo_sel" >> "$tmp_file"
+                mv "$tmp_file" "$dev_db"
+                echo "[OK] Guardado: $ip_item -> $modelo_sel"
+            else
+                echo "[!] Opcion no valida."
+            fi
+            ;;
+    esac
+}
+
+
+trafico_tiempo_real() {
+    local udp_port="${UDP_PORT:-7400}"
+    local bhttp_port="8883"
+    local dev_db="/root/udp/dispositivos.db"
+    local iface prev_rx prev_tx cur_rx cur_tx rx_rate tx_rate udp_st bhttp_st bhttp_devs udp_devs
+
+    [ -f "$dev_db" ] || touch "$dev_db"
+
+    iface="$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}')"
+    [ -z "$iface" ] && iface="$(awk -F: '$1 !~ /lo/ {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1); print $1; exit}' /proc/net/dev)"
+
+    get_bytes() {
+        local dev="$1"
+        if [ -n "$dev" ] && [ -r "/sys/class/net/${dev}/statistics/rx_bytes" ]; then
+            cat "/sys/class/net/${dev}/statistics/rx_bytes" "/sys/class/net/${dev}/statistics/tx_bytes"
+        else
+            printf "0\n0\n"
+        fi
+    }
+
+    format_bps() {
+        local bytes="${1:-0}"
+        if [ "$bytes" -ge 1048576 ]; then
+            awk -v b="$bytes" 'BEGIN { printf "%.2f MB/s", b / 1048576 }'
+        elif [ "$bytes" -ge 1024 ]; then
+            awk -v b="$bytes" 'BEGIN { printf "%.1f KB/s", b / 1024 }'
+        else
+            printf "%d B/s" "$bytes"
+        fi
+    }
+
+    parse_proto_devs() {
+        local mode="$1"
+        local port="$2"
+        awk -v mode="$mode" -v port="$port" -v db="$dev_db" '
+            BEGIN {
+                while ((getline line < db) > 0) {
+                    gsub(/\r$/, "", line)
+                    if (line ~ /^[[:space:]]*(#|$)/) continue
+                    sep = index(line, "|")
+                    if (sep > 0) {
+                        k = substr(line, 1, sep - 1)
+                        v = substr(line, sep + 1)
+                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+                        if (k != "" && v != "" && k !~ /^PON_AQUI/) models[k] = v
+                    }
+                }
+                close(db)
+            }
+            {
+                if (mode == "tcp") {
+                    if ($1 == "LISTEN") next
+                    local_ep = $4
+                    peer_ep = $5
+                } else {
+                    local_ep = $4
+                    peer_ep = $5
+                }
+                if (local_ep !~ (":" port "$")) next
+                gsub(/^\[::ffff:/, "", peer_ep)
+                gsub(/::ffff:/, "", peer_ep)
+                gsub(/\]$/, "", peer_ep)
+                ip = peer_ep
+                if (match(peer_ep, /^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):[0-9]+$/, m)) {
+                    ip = m[1]
+                } else if (match(peer_ep, /^\[([^]]+)\]:[0-9]+$/, m)) {
+                    ip = m[1]
+                } else {
+                    sub(/:[^:]+$/, "", ip)
+                }
+                if (ip == "" || ip == "*" || ip == "0.0.0.0" || ip == "127.0.0.1" || ip == "::" || ip == "::1") next
+                if (mode == "udp" && (ip == "0.0.0.0" || ip == "*")) next
+                cnt[ip]++
+            }
+            END {
+                for (ip in cnt) {
+                    label = (ip in models) ? models[ip] : "Modelo no asignado"
+                    printf "  - %s [%s] (%d)\n", ip, label, cnt[ip]
+                }
+            }
+        '
+    }
+
+    trap 'printf "\033[?25h\n[i] Monitor cerrado.\n"; return 0' INT
+    printf "\033[?25l"
+
+    read -r prev_rx prev_tx < <(get_bytes "$iface" | tr '\n' ' ')
+
+    while true; do
+        sleep 1
+        read -r cur_rx cur_tx < <(get_bytes "$iface" | tr '\n' ' ')
+        rx_rate=$(( cur_rx - prev_rx ))
+        tx_rate=$(( cur_tx - prev_tx ))
+        [ "$rx_rate" -lt 0 ] && rx_rate=0
+        [ "$tx_rate" -lt 0 ] && tx_rate=0
+        prev_rx="$cur_rx"
+        prev_tx="$cur_tx"
+
+        udp_st="$(systemctl is-active "${UDP_SERVICE:-udp-custom.service}" 2>/dev/null || echo off)"
+        bhttp_st="$(systemctl is-active "bhttp-server.service" 2>/dev/null || echo off)"
+
+        bhttp_devs="$(ss -tn 2>/dev/null | parse_proto_devs "tcp" "$bhttp_port")"
+        udp_devs="$(ss -un 2>/dev/null | parse_proto_devs "udp" "$udp_port")"
+
+        printf "\033[H\033[J"
+        printf "${CYAN:-}=== MONITOR EN TIEMPO REAL ===${RESET:-}\n"
+        printf "Vel: ${GREEN:-}DL %s${RESET:-} | ${BLUE:-}UL %s${RESET:-}\n\n" "$(format_bps "$rx_rate")" "$(format_bps "$tx_rate")"
+
+        printf "${CYAN:-}[BHTTP :%s - %s]${RESET:-}\n" "$bhttp_port" "$bhttp_st"
+        if [ -n "$bhttp_devs" ]; then
+            printf "%s\n" "$bhttp_devs"
+        else
+            echo "  Sin dispositivos conectados por BHTTP."
+        fi
+
+        printf "\n${CYAN:-}[UDP :%s - %s]${RESET:-}\n" "$udp_port" "$udp_st"
+        if [ -n "$udp_devs" ]; then
+            printf "%s\n" "$udp_devs"
+        else
+            echo "  Sin dispositivos conectados por UDP."
+        fi
+
+        printf "\n${YELLOW:-}[Ctrl+C para volver]${RESET:-}\n"
+    done
+}
+
+
+
+
+
+
+estado_todos_servicios() {
+    local svc_bhttp="bhttp-server.service"
+    local svc_udp="${UDP_SERVICE:-udp-custom.service}"
+    local udp_port="${UDP_PORT:-7400}"
+
+    echo ""
+    echo -e "${CYAN}=== ESTADO DE SERVICIOS (BHTTP / UDP-CUSTOM) ===${RESET}"
+
+    for svc in "$svc_bhttp" "$svc_udp"; do
+        echo ""
+        echo -e "${WHITE}Servicio:${RESET} ${svc}"
+        if systemctl list-unit-files "$svc" >/dev/null 2>&1 || systemctl status "$svc" >/dev/null 2>&1; then
+            echo -e "  Habilitado : $(systemctl is-enabled "$svc" 2>/dev/null || echo desconocido)"
+            echo -e "  Estado     : $(systemctl is-active "$svc" 2>/dev/null || echo inactivo)"
+            systemctl status "$svc" --no-pager -l 2>/dev/null | sed -n '1,6p' | sed 's/^/  /'
+        else
+            echo -e "  ${YELLOW}[!] Unidad no encontrada en systemd.${RESET}"
+        fi
+    done
+
+    echo ""
+    echo -e "${CYAN}=== PUERTOS EN ESCUCHA (8883 / ${udp_port}) ===${RESET}"
+    ss -tulnp 2>/dev/null | grep -E ":8883|:${udp_port}|bhttp|udp-custom" || echo "  Sin sockets activos en 8883 o ${udp_port}."
+    echo ""
+}
+
+iniciar_udp_custom() {
+    local svc="${UDP_SERVICE:-udp-custom.service}"
+    local port="${UDP_PORT:-7400}"
+    if type asegurar_udp_custom >/dev/null 2>&1; then
+        asegurar_udp_custom || return 1
+    fi
+    systemctl start "$svc"
+    sleep 1
+    echo -e "${GREEN:-}[OK] Servicio ${svc} iniciado en el puerto ${port}/udp.${RESET:-}"
+    systemctl status "$svc" --no-pager -l || true
+}
+
+detener_udp_custom() {
+    local svc="${UDP_SERVICE:-udp-custom.service}"
+    local port="${UDP_PORT:-7400}"
+    systemctl stop "$svc"
+    sleep 1
+    echo -e "${YELLOW:-}[i] Servicio ${svc} detenido (puerto ${port}/udp).${RESET:-}"
+    systemctl status "$svc" --no-pager -l || true
+}
+
+crear_cuenta_udp() {
+    local u p d m ip_vps
+    echo ""
+    read -rp "${CYAN}Usuario: ${RESET}" u
+    read -rp "${CYAN}Contrasena: ${RESET}" p
+    read -rp "${CYAN}Dias de validez: ${RESET}" d
+    read -rp "${CYAN}Max. conexiones simultaneas: ${RESET}" m
+
+    crear "$u" "$p" "$d" "$m" || return 1
+
+    if asegurar_udp_custom; then
+        ip_vps="$(obtener_ip 2>/dev/null || curl -4s ifconfig.me || true)"
+        echo ""
+        echo -e "${GREEN}[OK] Cuenta UDP lista para usar.${RESET}"
+        echo -e "  IP Servidor : ${ip_vps:-IP_DEL_VPS}"
+        echo -e "  Usuario     : ${u}"
+        echo -e "  Puerto UDP  : ${UDP_PORT}"
+        echo -e "  Estado UDP  : $(systemctl is-active "$UDP_SERVICE" 2>/dev/null || echo inactivo)"
+    else
+        echo -e "${RED}[!] Cuenta creada, pero falta colocar/activar ${UDP_BIN} en el puerto ${UDP_PORT}.${RESET}"
+    fi
+}
+
+menu_interactivo() {
+  while true; do
+    clear
+    echo "${MAGENTA}+==============================================+${RESET}"
+    echo "${BG_DARK_BLUE}${BOLD}       PANEL DE CONTROL SSH / TUNEL V2          ${RESET}"
+    echo "${MAGENTA}+==============================================+${RESET}"
+    echo "${CYAN}  [${GREEN}1${CYAN}] ${WHITE}Crear nueva cuenta${RESET}"
+    echo "${CYAN}  [${YELLOW}2${CYAN}] ${WHITE}Listar cuentas registradas${RESET}"
+    echo "${CYAN}  [${RED}3${CYAN}] ${WHITE}Eliminar cuenta${RESET}"
+    echo "${CYAN}  [${BLUE}4${CYAN}] ${WHITE}Ver estado del servicio BHTTP${RESET}"
+    echo "${CYAN}  [${MAGENTA}5${CYAN}] ${WHITE}Ver IP, usuario y contrasena${RESET}"
+    echo "${CYAN}  [${GREEN}6${CYAN}] ${WHITE}Iniciar servicio BHTTP${RESET}"
+    echo "${CYAN}  [${RED}7${CYAN}] ${WHITE}Detener servicio BHTTP${RESET}"
+    echo "${CYAN}  [${YELLOW}8${CYAN}] ${WHITE}Reiniciar servicio BHTTP${RESET}"
+    echo "${CYAN}  [${BLUE}9${CYAN}] ${WHITE}Instalar / recompilar BHTTP${RESET}"
+        echo "${CYAN} [${GREEN}10${CYAN}] ${WHITE}Crear cuenta UDP (puerto 7400)${RESET}"
+        echo "${CYAN} [${GREEN}11${CYAN}] ${WHITE}Iniciar servicio UDP (puerto 7400)${RESET}"
+        echo "${CYAN} [${RED}12${CYAN}] ${WHITE}Detener servicio UDP (puerto 7400)${RESET}"
+        echo "${CYAN} [${BLUE}13${CYAN}] ${WHITE}Ver estado de todos los servicios (BHTTP + UDP)${RESET}"
+        echo "${CYAN} [${GREEN}14${CYAN}] ${WHITE}Ver trafico en tiempo real (UDP + BHTTP)${RESET}"
+        echo "${CYAN} [${BLUE}15${CYAN}] ${WHITE}Modificar modelo de dispositivos conectados${RESET}"
+        echo "${CYAN} [${YELLOW}16${CYAN}] ${WHITE}Ver ultimos dispositivos conectados (UDP + BHTTP)${RESET}"
+        echo "${CYAN} [${RED}17${CYAN}] ${WHITE}Bloquear / desbloquear dispositivos (UDP + BHTTP)${RESET}"
+        echo "${CYAN} [${GREEN}18${CYAN}] ${WHITE}Guardar / restaurar script completo (otro VPS)${RESET}"
+    echo "${CYAN}  [${RED}0${CYAN}] ${WHITE}Salir del panel${RESET}"
+    echo "${MAGENTA}+==============================================+${RESET}"
+        echo -e "\033[1;96;5m>>> BY: THE VINCEL <<<\033[0m"
+    read -rp "${YELLOW}-> Elige una opcion: ${RESET}" op
+
+    case "$op" in
+      1) declare -f anim_spinner_rapido >/dev/null 2>&1 && anim_spinner_rapido "Opcion 1..."; echo ""
+        read -rp "${CYAN}Usuario: ${RESET}" u
+        read -rp "${CYAN}Contrasena: ${RESET}" p
+        read -rp "${CYAN}Dias de validez: ${RESET}" d
+        read -rp "${CYAN}Max. conexiones simultaneas: ${RESET}" m
+        crear "$u" "$p" "$d" "$m" || true
+        pausa
+        ;;
+      2) declare -f anim_spinner_rapido >/dev/null 2>&1 && anim_spinner_rapido "Opcion 2..."; echo ""
+        listar
+        pausa
+        ;;
+      3) declare -f anim_spinner_rapido >/dev/null 2>&1 && anim_spinner_rapido "Opcion 3..."; echo ""
+        read -rp "${RED}Usuario a eliminar: ${RESET}" u
+        borrar "$u" || true
+        pausa
+        ;;
+      4) declare -f anim_spinner_rapido >/dev/null 2>&1 && anim_spinner_rapido "Opcion 4..."; echo ""
+        ver_estado_bhttp
+        pausa
+        ;;
+      5) declare -f anim_spinner_rapido >/dev/null 2>&1 && anim_spinner_rapido "Opcion 5..."; echo ""
+        read -rp "${MAGENTA}Usuario especifico (Enter para ver todas): ${RESET}" u_buscado
+        ver_credenciales "$u_buscado"
+        pausa
+        ;;
+      6) declare -f anim_spinner_rapido >/dev/null 2>&1 && anim_spinner_rapido "Opcion 6..."; echo ""
+        iniciar_bhttp || true
+        pausa
+        ;;
+      7) declare -f anim_spinner_rapido >/dev/null 2>&1 && anim_spinner_rapido "Opcion 7..."; echo ""
+        detener_bhttp || true
+        pausa
+        ;;
+      8) declare -f anim_spinner_rapido >/dev/null 2>&1 && anim_spinner_rapido "Opcion 8..."; echo ""
+        reiniciar_bhttp || true
+        pausa
+        ;;
+      9) declare -f anim_spinner_rapido >/dev/null 2>&1 && anim_spinner_rapido "Opcion 9..."; echo ""
+        instalar_bhttp_auto && systemctl restart "$BHTTP_SERVICE" || true
+        pausa
+        ;;
+      10) declare -f anim_spinner_rapido >/dev/null 2>&1 && anim_spinner_rapido "Opcion 10..."; crear_cuenta_udp || true
+          pausa
+          ;;
+      11) declare -f anim_spinner_rapido >/dev/null 2>&1 && anim_spinner_rapido "Opcion 11..."; iniciar_udp_custom || true
+          pausa
+          ;;
+      12) declare -f anim_spinner_rapido >/dev/null 2>&1 && anim_spinner_rapido "Opcion 12..."; detener_udp_custom || true
+          pausa
+          ;;
+      13) declare -f anim_spinner_rapido >/dev/null 2>&1 && anim_spinner_rapido "Opcion 13..."; estado_todos_servicios || true
+          pausa
+          ;;
+      14) declare -f anim_spinner_rapido >/dev/null 2>&1 && anim_spinner_rapido "Opcion 14..."; trafico_tiempo_real || true
+          pausa
+          ;;
+        16) declare -f anim_spinner_rapido >/dev/null 2>&1 && anim_spinner_rapido "Opcion 16..."; /usr/local/bin/rec16.sh ;;
+        17) declare -f anim_spinner_rapido >/dev/null 2>&1 && anim_spinner_rapido "Opcion 17..."; /usr/local/bin/bloqueo_dispositivos.sh ;;
+        18) /usr/local/bin/respaldo_panel.sh ;;
+      15) declare -f anim_spinner_rapido >/dev/null 2>&1 && anim_spinner_rapido "Opcion 15..."; menu_modelos_dispositivos || true
+          pausa
+          ;;
+      0) declare -f anim_spinner_rapido >/dev/null 2>&1 && anim_spinner_rapido "Opcion 0..."; echo "${GREEN}Hasta luego!${RESET}"
+        exit 0
+        ;;
+      *)
+        echo "${RED}[X] Opcion no valida.${RESET}"
+        sleep 1
+        ;;
+    esac
+  done
+}
+
+case "${1:-menu}" in
+  add)
+    [ "$#" -eq 5 ] || { echo "Uso: menu add <usuario> <password> <dias> <max_conexiones>"; exit 1; }
+    crear "$2" "$3" "$4" "$5"
+    ;;
+  del)
+    [ "$#" -eq 2 ] || { echo "Uso: menu del <usuario>"; exit 1; }
+    borrar "$2"
+    ;;
+  list)
+    listar
+    ;;
+  creds)
+    ver_credenciales "${2:-}"
+    ;;
+  start)
+    iniciar_bhttp
+    ;;
+  stop)
+    detener_bhttp
+    ;;
+  restart)
+    reiniciar_bhttp
+    ;;
+  install-bhttp)
+    instalar_bhttp_auto && systemctl restart "$BHTTP_SERVICE"
+    ;;
+  menu)
+    menu_interactivo
+    ;;
+  *)
+    echo "Uso:"
+    echo "  menu [menu]"
+    echo "  menu add <usuario> <password> <dias> <max_conexiones>"
+    echo "  menu del <usuario>"
+    echo "  menu list"
+    echo "  menu creds [usuario]"
+    echo "  menu start | stop | restart | install-bhttp"
+    exit 1
+    ;;
+esac
