@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Cambia thevincel01 y panel-ssh-tunel por los datos reales de tu repositorio en GitHub
-REPO_BASE="https://raw.githubusercontent.com/TU_USUARIO/TU_REPO/main"
+REPO_BASE="https://raw.githubusercontent.com/thevincel01/panel-ssh-tunel/main"
 
 # Nombres de archivos en tu repo (ajústalos si usas otros nombres)
 SCRIPTS_LIST=(
