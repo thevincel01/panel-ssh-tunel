@@ -7,6 +7,10 @@ REPO_BASE="https://raw.githubusercontent.com/thevincel01/panel-ssh-tunel/main"
 SCRIPTS_LIST=(
   "menu"
   "respaldo_panel.sh"
+  "animaciones.sh"
+  "bloqueo_dispositivos.sh"
+  "rec16.sh"
+  "recorder_recent.sh"
 )
 
 ARCH_RAW="$(uname -m)"
